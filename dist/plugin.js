@@ -1,9 +1,20 @@
-exports.version = 3.0
+exports.version = 3.1
 exports.apiRequired = 12.3
 exports.description = "NAS-optimized drive monitor. Passive mode subscribes to Windows event log; aggressive mode polls drive letters."
 exports.repo = "hugo529100/hfs-Disk-monitor"
 
 const { spawn } = require('child_process')
+
+// Shared logical-drive snapshot for other plugins (Frontend-Access-Speed reads it
+// through HFS customApiCall). It is refreshed by the same long-lived passive
+// PowerShell listener, so no second PowerShell process is needed.
+let onlineDrives = new Set()
+let drivesReady = false
+exports.customApi = {
+    diskMonitorOnlineDrives() {
+        return { ready: drivesReady, drives: [...onlineDrives] }
+    },
+}
 
 exports.config = {
     enabled: {
@@ -231,6 +242,7 @@ exports.init = api => {
     function startPassive() {
 
         passiveStopped = false
+        drivesReady = false
         const ids = new Set([...ERROR_IDS, ...REMOVAL_IDS])
         const idFilter = Array.from(ids).map(i => `EventID=${i}`).join(' or ')
 
@@ -320,7 +332,20 @@ exports.init = api => {
             }
 
             Write-Output 'watching'
+            $lastDrives = $null
             while ($true) {
+                $drives = @()
+                try {
+                    $drives = @([System.IO.Directory]::GetLogicalDrives() | ForEach-Object { $_.Substring(0,1).ToUpperInvariant() } | Sort-Object -Unique)
+                } catch { }
+                $driveKey = ($drives -join ',')
+                if ($driveKey -ne $lastDrives) {
+                    $drivePayload = [ordered]@{ Type = 'drives'; Drives = @($drives) } | ConvertTo-Json -Compress
+                    $driveBytes = [System.Text.Encoding]::UTF8.GetBytes($drivePayload + [char]10)
+                    $out.Write($driveBytes, 0, $driveBytes.Length)
+                    $out.Flush()
+                    $lastDrives = $driveKey
+                }
                 $events = @()
                 try { $events = Get-WinEvent -FilterXml $xml -MaxEvents 50 -ErrorAction SilentlyContinue } catch { }
                 foreach ($e in ($events | Sort-Object RecordId)) {
@@ -427,6 +452,12 @@ exports.init = api => {
                 if (!line) continue
                 try {
                     const event = JSON.parse(line)
+                    if (event.Type === 'drives') {
+                        const list = Array.isArray(event.Drives) ? event.Drives : event.Drives ? [event.Drives] : []
+                        onlineDrives = new Set(list.map(x => String(x).toUpperCase()).filter(x => /^[A-Z]$/.test(x)))
+                        drivesReady = true
+                        continue
+                    }
                     const category = categorize(event)
                     if (!category)
                         continue
@@ -466,6 +497,7 @@ exports.init = api => {
 
     function stopPassive() {
         passiveStopped = true
+        drivesReady = false
         if (passiveRestartTimer) {
             clearTimeout(passiveRestartTimer)
             passiveRestartTimer = null
